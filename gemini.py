@@ -89,9 +89,13 @@ class GestureRecognizer:
         self.base_frame_rotation = None
         self.last_valid_orientation = self._sanitize_quaternion(self.armEndPos.orientation)
 
+        # 安全位姿（急停后机械臂回到的固定位置）
+        self.SAFE_POSE = [0.0164, -0.339, 0.415, -1.662, 0.311, -1.708]
+
         # 非阻塞运动发送
         self._cmd_lock = threading.Lock()
         self._latest_target = None
+        self._stopped = False  # 急停标志，为 True 时不处理手势运动
         self._cmd_thread = threading.Thread(target=self._motion_sender, daemon=True)
         self._cmd_thread.start()
 
@@ -108,7 +112,7 @@ class GestureRecognizer:
             with self._cmd_lock:
                 target = self._latest_target
                 self._latest_target = None
-            if target is not None and self.robot is not None:
+            if target is not None and self.robot is not None and not self._stopped:
                 try:
                     self.robot.move_p(target)
                 except Exception as exc:
@@ -645,6 +649,39 @@ class GestureRecognizer:
         return True
 
     # ------------------------------------------------------------------
+    # 急停：回到安全位姿并重置标定状态
+    # ------------------------------------------------------------------
+    def emergency_stop(self):
+        """按下空格键触发：清空运动队列，移动机械臂到安全位姿，重置标定"""
+        print("\n[EMERGENCY STOP] Triggered! Moving arm to safe pose...")
+
+        # 1. 清空运动队列，停止手势跟随
+        with self._cmd_lock:
+            self._latest_target = None
+        self._stopped = True
+
+        # 2. 直接调用 move_p 回到安全位姿（不走线程，确保执行）
+        if self.robot is not None:
+            try:
+                self.robot.move_p(self.SAFE_POSE)
+                print(f"[EMERGENCY STOP] Safe pose sent: {self.SAFE_POSE}")
+            except Exception as exc:
+                print(f"[EMERGENCY STOP] move_p to safe pose failed: {exc}")
+                return
+
+        # 3. 重置标定状态，下次需要重新握拳标定和 r 标定
+        self.base_frame_origin = None
+        self.base_frame_rotation = None
+        self.gesture_start_time = None
+        self.last_gesture = None
+        print("[EMERGENCY STOP] Calibration cleared. Re-calibrate with FIST (3s) and 'r' key.")
+
+        # 4. 稍微等一下机械臂到位，然后解除急停，允许重新标定
+        time.sleep(3)
+        self._stopped = False
+        print("[EMERGENCY STOP] Released. Ready for re-calibration.\n")
+
+    # ------------------------------------------------------------------
     # 主循环
     # ------------------------------------------------------------------
     def run(self):
@@ -708,7 +745,9 @@ class GestureRecognizer:
                             self.centroid = self.smooth_position(self.centroid)
                             hand_rotation = self.smooth_rotation(hand_rotation)
 
-                            if self.base_frame_origin is not None and self.last_gesture == "OPEN_HAND":
+                            if (not self._stopped
+                                    and self.base_frame_origin is not None
+                                    and self.last_gesture == "OPEN_HAND"):
                                 relative_x = self.centroid[0] - self.base_frame_origin[0]
                                 relative_y = self.centroid[1] - self.base_frame_origin[1]
                                 relative_z = self.centroid[2] - self.base_frame_origin[2]
@@ -730,7 +769,7 @@ class GestureRecognizer:
                             2,
                         )
 
-                        if current_gesture == self.last_gesture:
+                        if not self._stopped and current_gesture == self.last_gesture:
                             if current_gesture == "FIST":
                                 current_time = time.time()
                                 if self.gesture_start_time is None:
@@ -751,6 +790,8 @@ class GestureRecognizer:
                     break
                 if key == ord("r"):
                     self.capture_arm_reference_pose("manual")
+                if key == 32:  # 空格键
+                    self.emergency_stop()
 
         finally:
             try:
