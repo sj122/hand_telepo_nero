@@ -3,10 +3,15 @@ import time
 cfg = create_agx_arm_config(robot=ArmModel.NERO, firmeware_version=NeroFW.V111, channel="0",interface="agx_cando")
 robot = AgxArmFactory.create_arm(cfg)
 robot.connect()
-
-robot.set_speed_percent(10)
-pose=robot.get_tcp_pose()
-print("当前TCP位姿：", pose.msg)
+#  [-0.02579, -0.412767, 0.15734599999999999, -0.8317541083304176, 0.4792674125976429, -1.3094332713087458]
+while True:
+    fp = robot.get_flange_pose()
+    if fp is not None:
+        print(fp.msg)
+        print(fp.hz, fp.timestamp)
+#robot.set_speed_percent(10)
+pose=robot.get_flange_pose()
+print("当前位姿：", pose.msg)
 # pose.msg[0]-=0.1
 # robot.move_p(pose.msg)
 # # while True:
