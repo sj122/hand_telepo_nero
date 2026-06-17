@@ -1,4 +1,5 @@
 import math
+import threading
 import time
 import warnings
 
@@ -6,7 +7,7 @@ import cv2
 import mediapipe as mp
 import numpy as np
 import pyrealsense2 as rs
-from scipy.spatial.transform import Rotation as R, Slerp
+from scipy.spatial.transform import Rotation as R
 
 
 class Quaternion:
@@ -26,7 +27,7 @@ class Pose:
 class GestureRecognizer:
     def __init__(self):
         self.speed_percent = 40
-        self.command_interval = 0.12
+        self.command_interval = 0.05          # 20Hz，原来是 0.2s（5Hz）
         self.gripper_command_interval = 0.15
         self.enable_timeout = 5.0
         self.enable_poll_interval = 0.05
@@ -77,6 +78,7 @@ class GestureRecognizer:
         self.smoothed_centroid = None
         self.smoothed_rotation = None
         self.position_history = []
+        self.rotation_history = []          # 新增：旋转历史队列，仿照官方
         self.history_size = 5
 
         self.gripper_cmd = 0.0
@@ -87,10 +89,35 @@ class GestureRecognizer:
         self.base_frame_rotation = None
         self.last_valid_orientation = self._sanitize_quaternion(self.armEndPos.orientation)
 
+        # 非阻塞运动发送
+        self._cmd_lock = threading.Lock()
+        self._latest_target = None
+        self._cmd_thread = threading.Thread(target=self._motion_sender, daemon=True)
+        self._cmd_thread.start()
+
         self._connect_robot()
         self.capture_arm_reference_pose("startup")
         print("Init complete. Hold FIST for 3 seconds to calibrate, OPEN_HAND to move, r to recapture pose, q to quit.")
 
+    # ------------------------------------------------------------------
+    # 运动发送线程（非阻塞，最新值覆盖旧值）
+    # ------------------------------------------------------------------
+    def _motion_sender(self):
+        """专用线程：以固定频率发送最新的目标位姿，旧目标自动丢弃"""
+        while True:
+            with self._cmd_lock:
+                target = self._latest_target
+                self._latest_target = None
+            if target is not None and self.robot is not None:
+                try:
+                    self.robot.move_p(target)
+                except Exception as exc:
+                    print(f"move_p failed: {exc}")
+            time.sleep(0.01)  # 100Hz 发送频率
+
+    # ------------------------------------------------------------------
+    # 机械臂连接
+    # ------------------------------------------------------------------
     def _connect_robot(self):
         from pyAgxArm import AgxArmFactory, ArmModel, NeroFW, create_agx_arm_config
 
@@ -116,6 +143,9 @@ class GestureRecognizer:
         print(f"Nero arm connected. speed_percent={self.speed_percent}")
         print("AGX_GRIPPER initialized.")
 
+    # ------------------------------------------------------------------
+    # 四元数工具函数
+    # ------------------------------------------------------------------
     def _quaternion_to_array(self, quat):
         if quat is None:
             return None
@@ -172,6 +202,193 @@ class GestureRecognizer:
             rpy = rotation.as_euler("xyz", degrees=False)
         return [float(rpy[0]), float(rpy[1]), float(rpy[2])]
 
+    # ------------------------------------------------------------------
+    # 仿照官方的四元数有效性检查
+    # ------------------------------------------------------------------
+    def is_valid_quaternion(self, quat):
+        """检查四元数模长是否接近 1，允许一定数值误差"""
+        magnitude_sq = quat.x ** 2 + quat.y ** 2 + quat.z ** 2 + quat.w ** 2
+        return 0.9 < magnitude_sq < 1.1
+
+    # ------------------------------------------------------------------
+    # 仿照官方的旋转矩阵有效性检查
+    # ------------------------------------------------------------------
+    def is_valid_rotation_matrix(self, rot):
+        det = np.linalg.det(rot)
+        if abs(det - 1.0) > 0.01:
+            return False
+        should_be_identity = np.dot(rot, rot.T)
+        return np.allclose(should_be_identity, np.eye(3), atol=0.1)
+
+    # ------------------------------------------------------------------
+    # 仿照官方的稳定旋转矩阵→四元数（用 trace 分支）
+    # ------------------------------------------------------------------
+    def rotation_matrix_to_quaternion_stable(self, rot):
+        """使用 trace 分支的稳定旋转矩阵→四元数转换"""
+        U, _, Vt = np.linalg.svd(rot)
+        rot = np.dot(U, Vt)
+
+        trace = rot[0, 0] + rot[1, 1] + rot[2, 2]
+
+        if trace > 0:
+            s = math.sqrt(trace + 1.0) * 2
+            qw = 0.25 * s
+            qx = (rot[2, 1] - rot[1, 2]) / s
+            qy = (rot[0, 2] - rot[2, 0]) / s
+            qz = (rot[1, 0] - rot[0, 1]) / s
+        elif (rot[0, 0] > rot[1, 1]) and (rot[0, 0] > rot[2, 2]):
+            s = math.sqrt(1.0 + rot[0, 0] - rot[1, 1] - rot[2, 2]) * 2
+            qw = (rot[2, 1] - rot[1, 2]) / s
+            qx = 0.25 * s
+            qy = (rot[0, 1] + rot[1, 0]) / s
+            qz = (rot[0, 2] + rot[2, 0]) / s
+        elif rot[1, 1] > rot[2, 2]:
+            s = math.sqrt(1.0 + rot[1, 1] - rot[0, 0] - rot[2, 2]) * 2
+            qw = (rot[0, 2] - rot[2, 0]) / s
+            qx = (rot[0, 1] + rot[1, 0]) / s
+            qy = 0.25 * s
+            qz = (rot[1, 2] + rot[2, 1]) / s
+        else:
+            s = math.sqrt(1.0 + rot[2, 2] - rot[0, 0] - rot[1, 1]) * 2
+            qw = (rot[1, 0] - rot[0, 1]) / s
+            qx = (rot[0, 2] + rot[2, 0]) / s
+            qy = (rot[1, 2] + rot[2, 1]) / s
+            qz = 0.25 * s
+
+        quat = np.array([qx, qy, qz, qw], dtype=float)
+        quat = quat / np.linalg.norm(quat)
+        if quat[3] < 0:
+            quat = -quat
+        return Quaternion(quat[0], quat[1], quat[2], quat[3])
+
+    # ------------------------------------------------------------------
+    # 仿照官方的加权四元数平均
+    # ------------------------------------------------------------------
+    def weighted_quaternion_average(self, quaternions):
+        """加权四元数平均，最近的数据权重最大"""
+        n = len(quaternions)
+        weights = np.linspace(0.1, 1.0, n)
+        weights = weights / np.sum(weights)
+
+        quats_array = np.array([[q.x, q.y, q.z, q.w] for q in quaternions], dtype=float)
+
+        Q = np.zeros((4, 4), dtype=float)
+        for i, q in enumerate(quats_array):
+            q_norm = q / np.linalg.norm(q)
+            Q += weights[i] * np.outer(q_norm, q_norm)
+
+        eigenvalues, eigenvectors = np.linalg.eig(Q)
+        max_idx = np.argmax(eigenvalues.real)
+        avg_quat = eigenvectors[:, max_idx].real
+
+        if avg_quat[3] < 0:
+            avg_quat = -avg_quat
+        return avg_quat / np.linalg.norm(avg_quat)
+
+    # ------------------------------------------------------------------
+    # 仿照官方的 SLERP
+    # ------------------------------------------------------------------
+    def slerp(self, q1, q2, t):
+        """球面线性插值，仿照官方实现"""
+        q1 = q1 / np.linalg.norm(q1)
+        q2 = q2 / np.linalg.norm(q2)
+
+        dot = np.dot(q1, q2)
+        if dot < 0.0:
+            q2 = -q2
+            dot = -dot
+
+        # 四元数非常接近时用线性插值
+        if dot > 0.9995:
+            result = q1 + t * (q2 - q1)
+            return result / np.linalg.norm(result)
+
+        theta_0 = np.arccos(dot)
+        theta = theta_0 * t
+        q3 = q2 - q1 * dot
+        q3 = q3 / np.linalg.norm(q3)
+
+        return q1 * np.cos(theta) + q3 * np.sin(theta)
+
+    # ------------------------------------------------------------------
+    # 位置平滑（保持原有，指数移动平均 + 移动平均）
+    # ------------------------------------------------------------------
+    def smooth_position(self, new_position):
+        if self.smoothed_centroid is None:
+            self.smoothed_centroid = new_position
+            return new_position
+
+        smoothed = (
+            self.smoothed_centroid[0] * (1 - self.smoothing_factor) + new_position[0] * self.smoothing_factor,
+            self.smoothed_centroid[1] * (1 - self.smoothing_factor) + new_position[1] * self.smoothing_factor,
+            self.smoothed_centroid[2] * (1 - self.smoothing_factor) + new_position[2] * self.smoothing_factor,
+        )
+        self.position_history.append(smoothed)
+        if len(self.position_history) > self.history_size:
+            self.position_history.pop(0)
+
+        avg_x = sum(point[0] for point in self.position_history) / len(self.position_history)
+        avg_y = sum(point[1] for point in self.position_history) / len(self.position_history)
+        avg_z = sum(point[2] for point in self.position_history) / len(self.position_history)
+        self.smoothed_centroid = (avg_x, avg_y, avg_z)
+        return self.smoothed_centroid
+
+    # ------------------------------------------------------------------
+    # 旋转平滑 —— 仿照官方：加权平均 + SLERP + 有效性检查
+    # ------------------------------------------------------------------
+    def smooth_rotation(self, new_rotation):
+        """仿照官方的双层旋转平滑：加权平均 → SLERP"""
+        if self.smoothed_rotation is None:
+            self.smoothed_rotation = self._sanitize_quaternion(new_rotation)
+            self.rotation_history = [self.smoothed_rotation] * self.history_size
+            return self.smoothed_rotation
+
+        # 有效性检查
+        if not self.is_valid_quaternion(new_rotation):
+            print("Invalid quaternion received, using previous value")
+            return self.smoothed_rotation
+
+        safe_new = self._sanitize_quaternion(new_rotation)
+
+        # 添加到旋转历史队列
+        self.rotation_history.append(safe_new)
+        if len(self.rotation_history) > self.history_size:
+            self.rotation_history.pop(0)
+
+        # 第一层：加权平均
+        if len(self.rotation_history) >= 2:
+            avg_quat_arr = self.weighted_quaternion_average(self.rotation_history)
+            target_quat = self._array_to_quaternion(avg_quat_arr)
+
+            # 第二层：与上一帧做 SLERP 插值
+            current_q = self._quaternion_to_array(self.smoothed_rotation)
+            target_q = self._quaternion_to_array(target_quat)
+            interp_q = self.slerp(current_q, target_q, self.smoothing_factor)
+            self.smoothed_rotation = self._sanitize_quaternion(
+                self._array_to_quaternion(interp_q),
+                fallback=self.smoothed_rotation,
+            )
+        else:
+            # 不够两帧时只做与上一帧的 SLERP
+            q1 = self._quaternion_to_array(self.smoothed_rotation)
+            q2 = self._quaternion_to_array(safe_new)
+            if np.dot(q1, q2) < 0:
+                q2 = -q2
+            try:
+                interp_q = self.slerp(q1, q2, self.smoothing_factor)
+                self.smoothed_rotation = self._sanitize_quaternion(
+                    self._array_to_quaternion(interp_q),
+                    fallback=self.smoothed_rotation,
+                )
+            except Exception as exc:
+                print(f"Rotation smoothing fallback: {exc}")
+                self.smoothed_rotation = self.smoothed_rotation
+
+        return self.smoothed_rotation
+
+    # ------------------------------------------------------------------
+    # 解析 flange pose 消息
+    # ------------------------------------------------------------------
     def _parse_pose_msg(self, pose_msg):
         if pose_msg is None:
             return None
@@ -201,56 +418,13 @@ class GestureRecognizer:
         )
         return True
 
-    def smooth_position(self, new_position):
-        if self.smoothed_centroid is None:
-            self.smoothed_centroid = new_position
-            return new_position
-
-        smoothed = (
-            self.smoothed_centroid[0] * (1 - self.smoothing_factor) + new_position[0] * self.smoothing_factor,
-            self.smoothed_centroid[1] * (1 - self.smoothing_factor) + new_position[1] * self.smoothing_factor,
-            self.smoothed_centroid[2] * (1 - self.smoothing_factor) + new_position[2] * self.smoothing_factor,
-        )
-        self.position_history.append(smoothed)
-        if len(self.position_history) > self.history_size:
-            self.position_history.pop(0)
-
-        avg_x = sum(point[0] for point in self.position_history) / len(self.position_history)
-        avg_y = sum(point[1] for point in self.position_history) / len(self.position_history)
-        avg_z = sum(point[2] for point in self.position_history) / len(self.position_history)
-        self.smoothed_centroid = (avg_x, avg_y, avg_z)
-        return self.smoothed_centroid
-
-    def smooth_rotation(self, new_rotation):
-        safe_new = self._sanitize_quaternion(new_rotation)
-        if self.smoothed_rotation is None:
-            self.smoothed_rotation = safe_new
-            return safe_new
-
-        safe_current = self._sanitize_quaternion(self.smoothed_rotation, fallback=safe_new)
-        q1 = self._quaternion_to_array(safe_current)
-        q2 = self._quaternion_to_array(safe_new)
-
-        if np.dot(q1, q2) < 0:
-            q2 = -q2
-
-        try:
-            rotations = R.from_quat([q1, q2])
-            slerp_interpolator = Slerp([0, 1], rotations)
-            interp_rot = slerp_interpolator([self.smoothing_factor]).as_quat()[0]
-            self.smoothed_rotation = self._sanitize_quaternion(
-                self._array_to_quaternion(interp_rot),
-                fallback=safe_current,
-            )
-        except ValueError as exc:
-            print(f"Rotation smoothing fallback triggered: {exc}")
-            self.smoothed_rotation = safe_current
-        return self.smoothed_rotation
-
-    def pixel_to_3d(self, u, v, depth):
-        if depth == 0:
+    # ------------------------------------------------------------------
+    # 像素→3D（直接从深度数组取值，不再逐点 API 调用）
+    # ------------------------------------------------------------------
+    def pixel_to_3d(self, u, v, depth_mm):
+        if depth_mm == 0:
             return None
-        depth_m = depth * 0.001
+        depth_m = depth_mm * 0.001
         point = rs.rs2_deproject_pixel_to_point(self.intrinsics, [u, v], depth_m)
         return (point[0], point[1], point[2])
 
@@ -262,56 +436,92 @@ class GestureRecognizer:
     def calculate_distance_new(self, p1, p2):
         return math.sqrt((p2.x - p1.x) ** 2 + (p2.y - p1.y) ** 2)
 
+    # ------------------------------------------------------------------
+    # 手部方向计算 —— 仿照官方：加拇指参考 + 旋转矩阵有效性检查
+    # ------------------------------------------------------------------
     def calculate_hand_orientation(self, landmarks_3d):
         try:
             wrist = np.array(landmarks_3d[0], dtype=float)
             middle_mcp = np.array(landmarks_3d[9], dtype=float)
             index_mcp = np.array(landmarks_3d[5], dtype=float)
             pinky_mcp = np.array(landmarks_3d[17], dtype=float)
+            thumb_cmc = np.array(landmarks_3d[1], dtype=float)   # THUMB_CMC
 
+            # 手掌平面的两个向量
             v1 = index_mcp - wrist
             v2 = pinky_mcp - wrist
-            if np.linalg.norm(v1) < 1e-6 or np.linalg.norm(v2) < 1e-6:
-                return self._sanitize_quaternion(None)
 
             palm_normal = np.cross(v1, v2)
             palm_normal_norm = np.linalg.norm(palm_normal)
             if palm_normal_norm < 1e-6:
-                return self._sanitize_quaternion(None)
+                print("Invalid palm normal, using default orientation")
+                return self.last_valid_orientation
+
             palm_normal = palm_normal / palm_normal_norm
 
+            # 手掌方向（手腕→中指MCP）
             palm_direction = middle_mcp - wrist
             palm_direction_norm = np.linalg.norm(palm_direction)
             if palm_direction_norm < 1e-6:
-                return self._sanitize_quaternion(None)
+                print("Invalid palm direction, using default orientation")
+                return self.last_valid_orientation
             palm_direction = palm_direction / palm_direction_norm
 
-            z_axis = -palm_normal
-            y_axis = palm_direction
-            x_axis = np.cross(y_axis, z_axis)
-            x_axis_norm = np.linalg.norm(x_axis)
-            if x_axis_norm < 1e-6:
-                return self._sanitize_quaternion(None)
-            x_axis = x_axis / x_axis_norm
-            y_axis = np.cross(z_axis, x_axis)
-            y_axis_norm = np.linalg.norm(y_axis)
-            if y_axis_norm < 1e-6:
-                return self._sanitize_quaternion(None)
-            y_axis = y_axis / y_axis_norm
+            # 仿照官方：用拇指方向作为参考来提高稳定性
+            thumb_direction = thumb_cmc - wrist
+            thumb_direction_norm = np.linalg.norm(thumb_direction)
 
+            if thumb_direction_norm > 1e-6:
+                thumb_direction = thumb_direction / thumb_direction_norm
+                side_direction = np.cross(palm_normal, palm_direction)
+                side_direction_norm = np.linalg.norm(side_direction)
+                if side_direction_norm > 1e-6:
+                    side_direction = side_direction / side_direction_norm
+
+                z_axis = -palm_normal
+                y_axis = palm_direction
+                x_axis = np.cross(y_axis, z_axis)
+                x_axis_norm = np.linalg.norm(x_axis)
+                if x_axis_norm < 1e-6:
+                    x_axis = side_direction
+                else:
+                    x_axis = x_axis / x_axis_norm
+
+                y_axis = np.cross(z_axis, x_axis)
+                y_axis_norm = np.linalg.norm(y_axis)
+                if y_axis_norm > 1e-6:
+                    y_axis = y_axis / y_axis_norm
+                else:
+                    y_axis = palm_direction
+            else:
+                # 备用：使用世界 Y 轴作为参考
+                z_axis = -palm_normal
+                x_axis = np.cross([0, 1, 0], z_axis)
+                if np.linalg.norm(x_axis) < 1e-6:
+                    x_axis = np.cross([1, 0, 0], z_axis)
+                x_axis = x_axis / np.linalg.norm(x_axis)
+                y_axis = np.cross(z_axis, x_axis)
+
+            # 构建旋转矩阵
             rotation_matrix = np.column_stack([x_axis, y_axis, z_axis])
-            u, _, vh = np.linalg.svd(rotation_matrix)
-            rotation_matrix = u @ vh
-            if np.linalg.det(rotation_matrix) < 0:
-                u[:, -1] *= -1
-                rotation_matrix = u @ vh
 
-            quat = R.from_matrix(rotation_matrix).as_quat()
-            return self._sanitize_quaternion(self._array_to_quaternion(quat))
+            # 仿照官方：检查旋转矩阵有效性
+            if not self.is_valid_rotation_matrix(rotation_matrix):
+                print("Invalid rotation matrix, using previous orientation")
+                return self.last_valid_orientation
+
+            # 仿照官方：用 trace 分支法稳定转换
+            quat = self.rotation_matrix_to_quaternion_stable(rotation_matrix)
+            self.last_valid_orientation = quat
+            return quat
+
         except Exception as exc:
             print(f"Hand orientation calculation error: {exc}")
-            return self._sanitize_quaternion(None)
+            return self.last_valid_orientation
 
+    # ------------------------------------------------------------------
+    # 手势识别
+    # ------------------------------------------------------------------
     def recognize_gesture(self, hand_landmarks):
         landmarks = hand_landmarks.landmark
         wrist = landmarks[0]
@@ -327,7 +537,6 @@ class GestureRecognizer:
         thumb_index_dist_new = self.calculate_distance_new(thumb_tip, index_tip) / palm_size
 
         index_mcp = landmarks[5]
-        middle_mcp = landmarks[9]
         ring_mcp = landmarks[13]
         pinky_mcp = landmarks[17]
 
@@ -351,6 +560,9 @@ class GestureRecognizer:
             return "FIST"
         return "UNKNOWN"
 
+    # ------------------------------------------------------------------
+    # 目标旋转计算
+    # ------------------------------------------------------------------
     def _build_target_rotation(self, hand_rotation):
         r_hand, safe_hand = self._rotation_from_quaternion(hand_rotation)
         if self.base_frame_rotation is not None:
@@ -369,6 +581,9 @@ class GestureRecognizer:
         )
         return R.from_quat(self._quaternion_to_array(final_quat)), final_quat
 
+    # ------------------------------------------------------------------
+    # 夹爪控制
+    # ------------------------------------------------------------------
     def _send_gripper_command(self, now):
         if self.end_effector is None:
             return False
@@ -390,6 +605,9 @@ class GestureRecognizer:
             print(f"move_gripper_m failed: {exc}")
             return False
 
+    # ------------------------------------------------------------------
+    # 发布目标位姿 —— 只设置最新目标，由专用线程发送
+    # ------------------------------------------------------------------
     def publish_target_pose(self, relativeX, relativeY, relativeZ, hand_rotation):
         if abs(relativeX) > 1.5 or abs(relativeY) > 1.5 or abs(relativeZ) > 1.5:
             print(f"Large movement ignored: {relativeX}, {relativeY}, {relativeZ}")
@@ -412,22 +630,25 @@ class GestureRecognizer:
             print("Robot is not connected; motion command skipped.")
             return False
 
-        try:
-            self.robot.move_p(target_pose)
-            self._send_gripper_command(now)
-            self.last_motion_command_time = now
-            print(
-                f"move_p xyz=({targetX:.4f}, {targetY:.4f}, {targetZ:.4f}) "
-                f"quat=({final_quat.x:.4f}, {final_quat.y:.4f}, {final_quat.z:.4f}, {final_quat.w:.4f}) "
-                f"rpy=({target_rpy[0]:.4f}, {target_rpy[1]:.4f}, {target_rpy[2]:.4f}) "
-                f"gripper={self.gripper_cmd:.4f}"
-            )
-            return True
-        except Exception as exc:
-            print(f"move_p failed: {exc}")
-            return False
+        # 非阻塞：只更新最新目标
+        with self._cmd_lock:
+            self._latest_target = target_pose
 
+        self._send_gripper_command(now)
+        self.last_motion_command_time = now
+        print(
+            f"move_p xyz=({targetX:.4f}, {targetY:.4f}, {targetZ:.4f}) "
+            f"quat=({final_quat.x:.4f}, {final_quat.y:.4f}, {final_quat.z:.4f}, {final_quat.w:.4f}) "
+            f"rpy=({target_rpy[0]:.4f}, {target_rpy[1]:.4f}, {target_rpy[2]:.4f}) "
+            f"gripper={self.gripper_cmd:.4f}"
+        )
+        return True
+
+    # ------------------------------------------------------------------
+    # 主循环
+    # ------------------------------------------------------------------
     def run(self):
+        depth_scale = None  # 用于深度图 mm 转米时验证单位
         try:
             while True:
                 frames = self.pipeline.wait_for_frames()
@@ -437,10 +658,18 @@ class GestureRecognizer:
                 if not depth_frame or not color_frame:
                     continue
 
+                # 整帧深度数组一次性取出来，后续用数组索引取值
+                depth_image = np.asanyarray(depth_frame.get_data())
+                if depth_scale is None:
+                    depth_scale = depth_frame.get_units()  # 通常 0.001
+                    print(f"Depth scale: {depth_scale} (value * scale = meters)")
+
                 color_image = np.asanyarray(color_frame.get_data())
                 image_rgb = cv2.cvtColor(color_image, cv2.COLOR_BGR2RGB)
                 results = self.hands.process(image_rgb)
                 marked_image = color_image.copy()
+
+                h, w = color_image.shape[:2]
 
                 if results.multi_hand_landmarks:
                     for hand_landmarks in results.multi_hand_landmarks:
@@ -452,18 +681,26 @@ class GestureRecognizer:
 
                         landmarks_3d = []
                         for landmark in hand_landmarks.landmark:
-                            u = int(landmark.x * color_image.shape[1])
-                            v = int(landmark.y * color_image.shape[0])
-                            if 0 <= u < color_image.shape[1] and 0 <= v < color_image.shape[0]:
-                                depth = depth_frame.get_distance(u, v) * 1000
-                                point_3d = self.pixel_to_3d(u, v, depth)
-                                landmarks_3d.append(point_3d if point_3d is not None else (0.0, 0.0, 0.0))
+                            u = int(landmark.x * w)
+                            v = int(landmark.y * h)
+                            if 0 <= u < w and 0 <= v < h:
+                                # 直接从深度数组取值，避免逐点 API 调用
+                                depth_mm = depth_image[v, u]
+                                if depth_mm > 0:
+                                    point_3d = self.pixel_to_3d(u, v, depth_mm)
+                                    landmarks_3d.append(point_3d if point_3d is not None else (0.0, 0.0, 0.0))
+                                else:
+                                    landmarks_3d.append((0.0, 0.0, 0.0))
                             else:
                                 landmarks_3d.append((0.0, 0.0, 0.0))
 
                         hand_rotation = None
                         desired_indices = [0, 5, 9, 13, 17]
-                        selected_pts = [landmarks_3d[index] for index in desired_indices if landmarks_3d[index] != (0.0, 0.0, 0.0)]
+                        selected_pts = [
+                            landmarks_3d[index]
+                            for index in desired_indices
+                            if index < len(landmarks_3d) and landmarks_3d[index] != (0.0, 0.0, 0.0)
+                        ]
                         if selected_pts:
                             center_point = np.mean(np.array(selected_pts, dtype=float), axis=0)
                             self.centroid = (float(center_point[0]), float(center_point[1]), float(center_point[2]))
